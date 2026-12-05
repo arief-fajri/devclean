@@ -4,7 +4,7 @@ What is left, not what happened. Shipped work is in [CHANGELOG.md](../../CHANGEL
 
 ## Where we are
 
-Product **1.0.0**, contract **v1.0.0** — aligned, as the Wave E ladder promised. The contract now breaks only at 2.0 ([one-point-oh.md](../decisions/one-point-oh.md)), and the document that defines it is diffed against the bridge by `contract-sync.test.ts`.
+Product **1.2.0**, contract **v1.3.0** — the two move independently after 1.0; the contract now breaks only at 2.0 ([one-point-oh.md](../decisions/one-point-oh.md)), and the document that defines it is diffed against the bridge by `contract-sync.test.ts`.
 
 1.0 was the stabilisation release: permanent-only cleanup (Trash removed pre-release so reclaimed space returns immediately), behavioural tests for the seven stores and the shell itself (a real DOM, G-UI-03 proved by firing keystrokes rather than matching strings), the contract document reconciled with the code that ships it, and dead gates removed so retention and Docker refusal each have exactly one source of truth. The record is in [CHANGELOG.md](../../CHANGELOG.md).
 

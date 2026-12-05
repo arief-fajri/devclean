@@ -1,6 +1,6 @@
 # Tauri Contract (public behavior contract)
 
-> The single document defining what the frontend may see. Changing this file = changing the contract → requires a deliberate review and a regression test. Version: **v1.2.1 (cleanup consequence copy)**. From v1.0.0 a caller-visible breaking change requires contract **2.0.0** — see [one-point-oh.md](../decisions/one-point-oh.md).
+> The single document defining what the frontend may see. Changing this file = changing the contract → requires a deliberate review and a regression test. Version: **v1.3.0 (honest opencode history cleanup)**. From v1.0.0 a caller-visible breaking change requires contract **2.0.0** — see [one-point-oh.md](../decisions/one-point-oh.md).
 
 ## Commands (19)
 
