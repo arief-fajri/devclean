@@ -805,6 +805,7 @@ dependencies = [
 name = "devclean-core"
 version = "1.1.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

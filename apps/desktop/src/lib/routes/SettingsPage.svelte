@@ -83,6 +83,9 @@
   let dockerScope = $state<DockerPruneScope>("build-cache");
   let sqliteBackup = $state(false);
   let aiCleanup = $state(false);
+  let opencodeRetentionDays = $state(30);
+  let opencodeDeleteAll = $state(false);
+  let opencodeSweepOrphans = $state(false);
   let scanAutomatically = $state(false);
   let checkUpdatesAutomatically = $state(false);
   let seeded = $state(false);
@@ -100,6 +103,9 @@
     dockerScope = settings.docker_prune_scope ?? "build-cache";
     sqliteBackup = settings.sqlite_backup ?? false;
     aiCleanup = settings.ai_cleanup_enabled ?? false;
+    opencodeRetentionDays = Math.max(1, settings.opencode_history_retention_days ?? 30);
+    opencodeDeleteAll = settings.opencode_history_delete_all ?? false;
+    opencodeSweepOrphans = settings.opencode_history_sweep_orphans ?? false;
     scanAutomatically = settings.scan_automatically ?? false;
     checkUpdatesAutomatically = settings.check_updates_automatically ?? false;
     void settingsStore.refreshCandidates();
@@ -139,6 +145,9 @@
       dockerScope !== (settings.docker_prune_scope ?? "build-cache") ||
       sqliteBackup !== (settings.sqlite_backup ?? false) ||
       aiCleanup !== (settings.ai_cleanup_enabled ?? false) ||
+      opencodeRetentionDays !== (settings.opencode_history_retention_days ?? 30) ||
+      opencodeDeleteAll !== (settings.opencode_history_delete_all ?? false) ||
+      opencodeSweepOrphans !== (settings.opencode_history_sweep_orphans ?? false) ||
       scanAutomatically !== (settings.scan_automatically ?? false) ||
       checkUpdatesAutomatically !== (settings.check_updates_automatically ?? false)
     );
@@ -183,6 +192,9 @@
     dockerScope = "build-cache";
     sqliteBackup = false;
     aiCleanup = false;
+    opencodeRetentionDays = 30;
+    opencodeDeleteAll = false;
+    opencodeSweepOrphans = false;
     scanAutomatically = false;
     checkUpdatesAutomatically = false;
     newRoot = "";
@@ -239,6 +251,9 @@
       docker_prune_scope: dockerScope,
       sqlite_backup: sqliteBackup,
       ai_cleanup_enabled: aiCleanup,
+      opencode_history_retention_days: opencodeRetentionDays,
+      opencode_history_delete_all: opencodeDeleteAll,
+      opencode_history_sweep_orphans: opencodeSweepOrphans,
     });
   }
 </script>
@@ -492,6 +507,75 @@
             AI history is currently <strong class="font-medium">report only</strong>.
           </p>
         {/if}
+
+        <div
+          class="mt-4 rounded-lg border border-zinc-200 p-3 dark:border-zinc-700"
+          data-testid="opencode-history-settings"
+        >
+          <h4 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            opencode history
+          </h4>
+          <p class="mt-1 text-xs text-zinc-500">
+            opencode stores its conversation log in a single SQLite database. Deleting only
+            the session rows leaves the event log behind; these controls decide how much of
+            that graph is removed.
+          </p>
+
+          <label class="mt-3 flex flex-wrap items-center gap-2 text-sm">
+            <span>Keep sessions younger than</span>
+            <input
+              type="number"
+              min="1"
+              max="3650"
+              class="field tnum w-24"
+              value={opencodeDeleteAll ? "" : opencodeRetentionDays}
+              oninput={(e) => {
+                const v = (e.currentTarget as HTMLInputElement).value.trim();
+                const n = Number(v);
+                opencodeRetentionDays =
+                  v === "" || !Number.isFinite(n) ? 30 : Math.max(1, Math.floor(n));
+              }}
+              disabled={opencodeDeleteAll}
+              aria-label="opencode history retention in days"
+              data-testid="opencode-retention-days"
+            />
+            <span>days</span>
+          </label>
+
+          <label class="mt-2 flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 accent-red-600"
+              bind:checked={opencodeDeleteAll}
+              data-testid="opencode-delete-all"
+            />
+            <span>
+              Delete ALL opencode history, ignoring retention
+              <span class="block text-xs text-zinc-500">
+                Dangerous. This removes every session, including today's. The confirmation
+                dialog still requires the irreversible-action acknowledgement.
+              </span>
+            </span>
+          </label>
+
+          <label class="mt-2 flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              class="mt-0.5 h-4 w-4 accent-emerald-600"
+              bind:checked={opencodeSweepOrphans}
+              data-testid="opencode-sweep-orphans"
+            />
+            <span>
+              Also delete orphaned history from sessions opencode already removed
+              <span class="block text-xs text-zinc-500">
+                These event/message/part rows have no session row, are not listed by
+                opencode, and cannot be resumed. They are usually the largest part of a
+                long-lived database.
+              </span>
+            </span>
+          </label>
+        </div>
+
         <label class="mt-2 flex items-start gap-2 text-sm">
           <input
             type="checkbox"
@@ -502,8 +586,9 @@
           <span>
             Back up the conversation database before deleting from it
             <span class="block text-xs text-zinc-500">
-              Off by default: the backup is a full copy, and the opencode database is around
-              13 GB. With it off you still see the size and the risk before confirming.
+              Off by default: the backup is a full copy, and the opencode database can be
+              tens of gigabytes. With it off you still see the size and the risk before
+              confirming.
             </span>
           </span>
         </label>

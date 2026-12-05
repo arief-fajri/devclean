@@ -11,6 +11,7 @@ pub mod format;
 pub mod limits;
 pub mod policy;
 pub mod preview_token;
+pub mod provider_context;
 pub mod safety;
 pub mod settings;
 pub mod system;
@@ -23,11 +24,13 @@ pub use limits::{
 };
 pub use policy::{block_reason_for, stamp_blocked_reason, PolicyInputs};
 pub use preview_token::{authorize, GateError, PreviewToken, PREVIEW_TTL_SECS};
+pub use provider_context::{OpencodeHistoryPolicy, ProviderContext};
 
 pub use safety::{SafetyError, SafetyValidator};
 pub use settings::{DockerPruneScope, Settings, ThemeMode};
 pub use system::{
-    app_data_dir, default_scan_roots, detect_scan_roots, home_dir, platform_name, ScanRootCandidate,
+    app_data_dir, available_bytes, default_scan_roots, detect_scan_roots, home_dir, platform_name,
+    ScanRootCandidate,
 };
 pub use types::{
     composite_age_days, Activity, BlockReason, CachedScan, CleanupPreview, CleanupPreviewItem,

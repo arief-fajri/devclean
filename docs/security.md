@@ -122,11 +122,15 @@ Two categories, handled differently:
 
 - **Filesystem history** (logs, session diffs, snapshots, tool output, plans, conversation transcripts) — age-pruned only. `CleanupAction::PruneOlderThan` takes a fixed glob AND a `skip_names` list; the skip list wins over the glob at any depth, so `history.jsonl`, `settings.json` and credentials survive even under `pattern: "*"` (I10).
 - **The SQLite history** — `opencode.db` is often the single largest item on a long-lived machine. It is gated by:
-  1. a cheap structural probe (open + read the schema catalog);
-  2. an **exclusive-lock test** — `BEGIN EXCLUSIVE` with a 0s busy timeout. If another process holds the file the lock fails and the cleanup is refused;
-  3. `PRAGMA foreign_keys = OFF` (opencode's schema declares `REFERENCES session(id)` with no `ON DELETE CASCADE`, so enforcing it would make the DELETE fail outright);
-  4. fixed `&'static str` statements with the age cutoff as a **bound parameter**, never interpolated;
-  5. `wal_checkpoint(TRUNCATE)` before `VACUUM`, without which freed pages stay claimed by the WAL and the file never shrinks.
+  1. a cheap structural probe (open + read the schema catalog) and a **schema capability check**. Any table that carries a `session_id` and is not part of the known session graph is a schema change DevClean does not understand; the cleanup refuses instead of leaving orphans behind;
+  2. a **file-handle probe** (`lsof`, with a `/proc` fallback on Linux) plus `BEGIN EXCLUSIVE` with a 0s busy timeout. The file-handle probe is the authoritative gate: in WAL mode an idle opencode connection can hold the file while another writer takes the exclusive lock. `pgrep -f opencode` is only a hint and is measurably unreliable;
+  3. fixed `&'static str` statements with the age cutoff and keyset cursor as **bound parameters** (`?1`, `?2`), never interpolated. Statements delete every child table explicitly (`event`, `event_sequence`, `message`, `part`, and the auxiliary session tables) so they work on both the old no-cascade schema and the current cascade schema;
+  4. a **free-space preflight** before any DELETE. The rebuild needs room for the surviving copy; refusing first means a full disk cannot turn a compaction failure into irreversible row loss;
+  5. **keyset-batched deletes** (`DELETE … RETURNING rowid`, 10,000 rows per batch) with `wal_checkpoint(TRUNCATE)` after each batch, so the WAL cannot grow to the size of the deleted log;
+  6. a rebuild by **`VACUUM INTO` a sibling file + `quick_check` + atomic rename**, never an in-place `VACUUM` (which needs up to 2× the original file in free space and is what produced `database or disk is full` on a full disk). The compacted copy is verified before it can replace anything;
+  7. a committed DELETE whose rebuild fails is reported as `partial`, with the row count and a clear retry instruction — never `failed / 0 B`, which would falsely imply nothing changed.
+
+  `reclaimable_bytes` is the eligible payload (a conservative lower bound), not the whole file. A resource from a stale scan is revalidated immediately before the write; if nothing matches the live retention/orphan policy, the cleanup refuses and tells the user to rescan.
 
 `sqlite_backup` defaults to **off**: a backup is a full second copy, and requiring as much free space as the database itself would make the feature unusable on smaller disks. With it off, the confirmation dialog states the size that would be needed and the risk, rather than failing at the last moment.
 

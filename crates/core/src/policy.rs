@@ -49,6 +49,16 @@ pub struct PolicyInputs {
     /// confirmed running" — a FAILED probe (`ProcState::Unknown`) never
     /// blocks (G-SAFE-07); it floors the safety instead, at scan time.
     pub browser_running: bool,
+    /// The provider enforces its own age window (opencode history). The
+    /// generic `Settings.retention_days` gate must not also apply: an
+    /// opencode resource has no single `age_days`, and blocking it as "age
+    /// unknown" would hide the dedicated retention setting that actually
+    /// controls the SQL cutoff.
+    pub provider_manages_retention: bool,
+    /// Per-provider settings the scanner hands to `scan_with`. Carried here
+    /// so the scan manager keeps one request struct rather than growing a
+    /// parallel settings argument.
+    pub opencode: crate::OpencodeHistoryPolicy,
 }
 
 impl Default for PolicyInputs {
@@ -63,6 +73,8 @@ impl Default for PolicyInputs {
             ai_cleanup_enabled: true,
             protected: false,
             browser_running: false,
+            provider_manages_retention: false,
+            opencode: crate::OpencodeHistoryPolicy::default(),
         }
     }
 }
@@ -143,17 +155,23 @@ pub fn block_reason_for(r: &Resource, p: PolicyInputs) -> Option<(BlockReason, S
 
     // 4. Age policy. An unknown age is held back: when in doubt, keep the
     //    data. `is_none_or` reads as "no age, or too young".
-    if let Some(keep) = p.retention_days {
-        if r.age_days.is_none_or(|d| d <= u64::from(keep)) {
-            return Some((
-                BlockReason::Retention,
-                match r.age_days {
-                    Some(d) => {
-                        format!("kept by your {keep}-day retention policy (this is {d}d old)")
-                    }
-                    None => format!("kept by your {keep}-day retention policy (age unknown)"),
-                },
-            ));
+    //
+    //    A provider that manages its own age window (opencode history) is
+    //    exempt: its resource is a whole database, not one item with a single
+    //    age, and the dedicated retention setting is the gate that matters.
+    if !p.provider_manages_retention {
+        if let Some(keep) = p.retention_days {
+            if r.age_days.is_none_or(|d| d <= u64::from(keep)) {
+                return Some((
+                    BlockReason::Retention,
+                    match r.age_days {
+                        Some(d) => {
+                            format!("kept by your {keep}-day retention policy (this is {d}d old)")
+                        }
+                        None => format!("kept by your {keep}-day retention policy (age unknown)"),
+                    },
+                ));
+            }
         }
     }
 

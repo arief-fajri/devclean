@@ -154,6 +154,12 @@ interface Settings {
   sqlite_backup: boolean;
   /** Allow cleanup of AI conversation history (v0.8.0, default false). */
   ai_cleanup_enabled: boolean;
+  /** opencode sessions younger than this are kept (v1.3.0, default 30). */
+  opencode_history_retention_days?: number;
+  /** Delete every opencode session, ignoring retention (v1.3.0). */
+  opencode_history_delete_all?: boolean;
+  /** Also delete orphaned event/message/part rows (v1.3.0). */
+  opencode_history_sweep_orphans?: boolean;
   /** Check GitHub Releases at startup (v0.12.0, default false). */
   check_updates_automatically: boolean;
 }
@@ -234,6 +240,32 @@ Not an IPC contract, but caller-visible: the menu bar is the only part of DevCle
 One click of either button opens the menu (`show_menu_on_left_click`); the info block above the actions is rebuilt from the on-disk scan cache, and `open`/`review`/`history`/`settings` additionally emit `tray_action`. There is no destructive item — see G-UI-02 in `docs/development/methodology/guardrails.md`.
 
 ## Contract changelog
+
+- `v1.3.0` — honest opencode history cleanup. **No command or event changed.**
+  **Types (additive, `#[serde(default)]`):** `Settings.opencode_history_retention_days`
+  (default **30**, never a derived `0`), `Settings.opencode_history_delete_all`
+  (default `false`), `Settings.opencode_history_sweep_orphans` (default `false`).
+  - **Behaviour:** `opencode_db` deletes the full session graph (`event`,
+    `event_sequence`, `message`, `part`, and the auxiliary session tables),
+    not only `session`; the old consequence copy described a scope the SQL
+    did not enforce. The orphan sweep removes event/message/part rows whose
+    session no longer exists and which opencode cannot list or resume.
+  - **Behaviour:** `reclaimable_bytes` for `opencode_db` is the eligible
+    payload, never the whole file. `freed_bytes` stays the measured
+    before/after difference.
+  - **Behaviour:** the executor preflights free space, deletes in keyset
+    batches with a checkpoint after each, and rebuilds through
+    `VACUUM INTO` + atomic swap. A committed DELETE whose rebuild fails is
+    reported as `partial`, not `failed / 0 B`.
+  - **Behaviour:** a stale cached resource is revalidated immediately before
+    the write; if nothing matches the live policy, the cleanup refuses and
+    tells the user to rescan.
+  - Regression tests: `the_action_covers_the_event_log_and_the_orphan_sweep`,
+    `survey_counts_only_sessions_past_the_cutoff_and_finds_the_orphan`,
+    `unknown_session_tables_are_refused`, `revalidate_refuses_a_stale_selection`,
+    `age_cleanup_removes_the_full_graph_and_orphans_keep_recent_sessions`,
+    `delete_all_empties_the_history`, `low_free_space_is_refused_before_anything_is_deleted`,
+    `a_child_process_holding_the_file_is_detected`.
 
 Contract versions are their own sequence, independent of the product version in `Cargo.toml` — the frontend and backend always ship together, so the contract changes on its own schedule. The two are aligned at 1.0.
 

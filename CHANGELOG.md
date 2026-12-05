@@ -11,6 +11,16 @@ Two version numbers move independently:
 
 A contract bump therefore does not imply a product release, and vice versa.
 
+## [Unreleased]
+
+### Fixed
+
+- **opencode history cleanup now deletes the history it advertises.** The provider only ran `DELETE FROM session`, leaving the 25.9 GB `event` log and orphaned `message`/`part` rows behind; VACUUM cannot delete orphan rows, so the old 29 GB "reclaimable" figure could never be returned. The cleanup now deletes the full session graph (`event`, `event_sequence`, `message`, `part`, and the auxiliary session tables) plus an opt-in orphan sweep for sessions opencode has already removed. `reclaimable_bytes` is the eligible payload, never the whole file (contract v1.3.0).
+- **A 29 GB database no longer fails with `database or disk is full`.** The old path used an in-place `VACUUM`, which needs up to 2× the file size (≈58 GB for a 29 GB database). The executor now preflights free space, deletes in keyset batches with a checkpoint after each, and rebuilds via `VACUUM INTO` + `quick_check` + atomic swap. A committed DELETE whose rebuild fails is reported as `partial`, not `failed / 0 B`.
+- **A stale scan can no longer delete a resource that no longer qualifies.** opencode history is revalidated immediately before the write; if nothing matches the live retention/orphan policy, the cleanup refuses and tells the user to rescan.
+- **The idleness gate works while opencode is actually running.** `BEGIN EXCLUSIVE` is not sufficient in WAL mode and `pgrep -f opencode` is measurably unreliable; the executor now refuses while `lsof`/`/proc` reports another process holding the file.
+- **opencode retention and scope are settings, not constants.** `Settings.opencode_history_retention_days` (default 30), `opencode_history_delete_all`, and `opencode_history_sweep_orphans` are exposed in Settings > Cleanup > AI history.
+
 ## [1.1.1] — 2026-11-12
 
 ### Fixed

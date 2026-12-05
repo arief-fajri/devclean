@@ -161,8 +161,15 @@ build_global_caches() {
     rm -f "$db"
     sqlite3 "$db" "
       CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER);
-      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT REFERENCES session(id));
-      CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT REFERENCES session(id));
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE event (id TEXT PRIMARY KEY, aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT);
+      CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY, seq INTEGER, owner_id TEXT);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE session_input (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE session_context_epoch (session_id TEXT PRIMARY KEY, data TEXT);
+      CREATE TABLE todo (session_id TEXT, position INTEGER, content TEXT);
+      CREATE TABLE session_share (session_id TEXT PRIMARY KEY, data TEXT);
     "
     local now_ms
     now_ms=$(( $(date +%s) * 1000 ))
@@ -171,8 +178,16 @@ build_global_caches() {
       # Half comfortably past any retention window, half recent.
       local age_days=$(( i % 2 == 0 ? 120 : 3 ))
       sqlite3 "$db" "INSERT INTO session VALUES ('s$i', $(( now_ms - age_days * 86400000 )));"
-      sqlite3 "$db" "INSERT INTO message VALUES ('m$i', 's$i');"
-      sqlite3 "$db" "INSERT INTO part VALUES ('p$i', 's$i');"
+      sqlite3 "$db" "INSERT INTO message VALUES ('m$i', 's$i', 'message');"
+      sqlite3 "$db" "INSERT INTO part VALUES ('p$i', 's$i', 'part');"
+      sqlite3 "$db" "INSERT INTO event VALUES ('e$i', 's$i', 1, 'test', 'event');"
+      sqlite3 "$db" "INSERT INTO event_sequence VALUES ('s$i', 1, NULL);"
+    done
+    # The bulk a long-lived database accumulates: sessions opencode has
+    # already removed, whose event log was left behind.
+    for ((i = 0; i < 40; i++)); do
+      sqlite3 "$db" "INSERT INTO event VALUES ('o$i', 'ses_orphan_$i', 1, 'test', 'orphan');"
+      sqlite3 "$db" "INSERT INTO event_sequence VALUES ('ses_orphan_$i', 1, NULL);"
     done
   else
     log "sqlite3 not found — the opencode history provider will find nothing"

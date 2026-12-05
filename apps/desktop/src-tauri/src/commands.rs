@@ -98,6 +98,8 @@ pub async fn run_scan(app: &AppHandle, state: &AppState) -> Result<ScanSummary, 
                 ai_cleanup_enabled: s.ai_cleanup_enabled,
                 protected: false,
                 browser_running,
+                provider_manages_retention: false,
+                opencode: s.provider_context().opencode,
             },
         )
     };
@@ -229,6 +231,8 @@ pub async fn scan_provider(
                 ai_cleanup_enabled: s.ai_cleanup_enabled,
                 protected: false,
                 browser_running,
+                provider_manages_retention: false,
+                opencode: s.provider_context().opencode,
             },
         )
     };
@@ -309,7 +313,8 @@ pub async fn preview_cleanup(
     let requested = ids.len();
     let engine = state.cleanup.clone();
     let resources = state.snapshot_resources();
-    let result = bounded_preview(engine, ids, resources, PREVIEW_TIMEOUT).await;
+    let provider_ctx = state.settings.lock().unwrap().provider_context();
+    let result = bounded_preview(engine, ids, resources, provider_ctx, PREVIEW_TIMEOUT).await;
 
     match &result {
         Ok(preview) => tracing::info!(
@@ -335,10 +340,12 @@ async fn bounded_preview(
     engine: devclean_cleanup::CleanupEngine,
     ids: Vec<String>,
     resources: HashMap<String, Resource>,
+    provider_ctx: devclean_core::ProviderContext,
     limit: std::time::Duration,
 ) -> Result<CleanupPreview, String> {
-    let work =
-        tokio::task::spawn_blocking(move || engine.preview(&ids, &resources, &providers_map()));
+    let work = tokio::task::spawn_blocking(move || {
+        engine.preview(&ids, &resources, &providers_map(), &provider_ctx)
+    });
     bounded(work, limit).await
 }
 
@@ -413,6 +420,7 @@ pub async fn cleanup(
     let scope = settings.docker_prune_scope;
     let ai_cleanup_enabled = settings.ai_cleanup_enabled;
     let retention_days = settings.retention_days;
+    let provider_ctx = settings.provider_context();
     let progress_app = app.clone();
     let total_ids = ids.len();
     let results = tokio::task::spawn_blocking(move || {
@@ -448,6 +456,7 @@ pub async fn cleanup(
                 ai_cleanup_enabled,
                 retention_days,
                 browser_running,
+                provider: provider_ctx,
             },
         )
     })
@@ -944,9 +953,15 @@ mod preview_deadline_tests {
         let engine = devclean_cleanup::CleanupEngine::default();
         let ids = vec!["nm:does-not-matter".to_string()];
         let resources: HashMap<String, Resource> = HashMap::new();
-        let preview = bounded_preview(engine, ids, resources, Duration::from_secs(30))
-            .await
-            .expect("an empty selection must preview fine");
+        let preview = bounded_preview(
+            engine,
+            ids,
+            resources,
+            devclean_core::ProviderContext::default(),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("an empty selection must preview fine");
         assert!(preview.items.is_empty(), "unknown ids resolve to nothing");
         assert!(
             !preview.preview_token.is_empty(),

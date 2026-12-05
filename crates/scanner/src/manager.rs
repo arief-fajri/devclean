@@ -188,13 +188,16 @@ impl ScanManager {
         // backwards and can read 9/9 with 4 still pending. Local (not a
         // struct field) so two concurrent runs never share it.
         let completed = Arc::new(AtomicUsize::new(0));
+        let provider_ctx = devclean_core::ProviderContext {
+            opencode: policy.opencode,
+        };
         for p in own_scanners {
             let roots = roots.clone();
             let sem = Arc::clone(&self.semaphore);
             let cancelled = Arc::clone(&self.cancelled);
             let cb = on_progress.clone();
             let started = on_started.clone();
-            let timeout = self.timeout;
+            let timeout = p.scan_budget().unwrap_or(self.timeout);
             let completed = Arc::clone(&completed);
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.unwrap();
@@ -223,7 +226,9 @@ impl ScanManager {
                 let roots = roots.clone();
                 let scanner = Arc::clone(&p);
                 let cancel_after = Arc::clone(&cancelled);
-                let scan = tokio::task::spawn_blocking(move || scanner.scan(&roots, &cancelled));
+                let scan = tokio::task::spawn_blocking(move || {
+                    scanner.scan_with(&roots, &cancelled, &provider_ctx)
+                });
                 let (found, status, detail) = match tokio::time::timeout(timeout, scan).await {
                     Ok(Ok(found)) => (found, None, None),
                     Ok(Err(e)) => {
@@ -420,6 +425,7 @@ impl ScanManager {
                     // Chrome would block node_modules too.
                     browser_running: policy.browser_running
                         && provider.is_some_and(|p| p.held_while_browsers_run()),
+                    provider_manages_retention: provider.is_some_and(|p| p.manages_retention()),
                     ..policy
                 },
             );
@@ -663,6 +669,8 @@ mod tests {
             ai_cleanup_enabled: true,
             protected: false,
             browser_running: false,
+            provider_manages_retention: false,
+            opencode: Default::default(),
         }
     }
 

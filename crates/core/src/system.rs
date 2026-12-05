@@ -432,6 +432,42 @@ pub fn augment_process_path() -> Vec<std::path::PathBuf> {
     added
 }
 
+/// Free bytes available on the filesystem holding `path`.
+///
+/// Used by destructive SQLite cleanup before it writes anything: `VACUUM
+/// INTO` needs room for a second copy of the surviving database. `None`
+/// means the platform could not answer, and callers must not read that as
+/// "plenty of space" (fail toward refusing, not toward deleting).
+#[cfg(unix)]
+pub fn available_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn field<T: Into<u64>>(v: T) -> u64 {
+        v.into()
+    }
+
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut buf) } != 0 {
+        return None;
+    }
+    let block = if buf.f_frsize != 0 {
+        field(buf.f_frsize)
+    } else {
+        field(buf.f_bsize)
+    };
+    (block != 0).then(|| field(buf.f_bavail).saturating_mul(block))
+}
+
+/// Windows (and anything else without `statvfs`): the DFS call is not
+/// reachable from `core`'s dependency set, so report "unknown" instead of
+/// guessing. The cleanup path treats unknown as a refusal.
+#[cfg(not(unix))]
+pub fn available_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

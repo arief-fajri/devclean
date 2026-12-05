@@ -48,6 +48,21 @@ G-SAFE-07  A failed liveness probe fails toward MORE caution, never less
            test — unknown_never_yields_safe,
            not_running_is_the_only_state_that_yields_safe,
            the_floor_never_lowers_a_more_cautious_verdict ✅
+G-SAFE-08  AI SQLite cleanup deletes the whole session graph or refuses.
+           `event`, `event_sequence`, `message`, `part` and the auxiliary
+           session tables are deleted explicitly; VACUUM is never relied on
+           to remove orphan rows. An unknown session-scoped table refuses the
+           operation.
+           Enforcement: code — fixed statement sets + `schema_kind` ·
+           test — the_action_covers_the_event_log_and_the_orphan_sweep,
+           age_cleanup_removes_the_full_graph_and_orphans_keep_recent_sessions,
+           unknown_session_tables_are_refused ✅
+G-SAFE-09  No SQLite write while any other process holds the file.
+           `lsof` (or `/proc` on Linux) is authoritative; an unanswerable
+           probe is a refusal, not "no holders". `pgrep` is only a hint.
+           Enforcement: code — `ai_guard::file_holders` in `run_sql` ·
+           test — a_child_process_holding_the_file_is_detected,
+           refuses_while_another_connection_holds_the_database ✅
 ```
 
 ## 2. Scan (G-SCAN)
@@ -86,6 +101,11 @@ G-SCAN-06  A scan that silently reports less than the truth is a bug, not a
             Enforcement: code — `Provider::measure() -> Option<u64>` ✅ ·
             test — unparseable_lines_are_skipped_not_fatal,
             parses_the_percentage_suffix_docker_actually_emits ✅
+G-SCAN-08  Reclaimable bytes for an age-scoped SQLite resource are the
+            eligible payload, never the whole file. Preview and cleanup use
+            `reclaimable_bytes_with`, not physical size.
+            Enforcement: code — `Provider::reclaimable_bytes_with` ·
+            test — survey_counts_only_sessions_past_the_cutoff_and_finds_the_orphan ✅
 G-SCAN-04  The UI thread is never blocked by filesystem work (scan re-measure,
             deletion, provider CLI). Enforcement: code — `cleanup` and
             `preview_cleanup` are async + `spawn_blocking`, so no sync command
@@ -202,6 +222,12 @@ G-UI-06  Every affordance the OS gives us must work. Hiding the window on
            deleted *or* if the shell goes back to `Builder::run`;
            tests::every_reveal_path_goes_through_one_function fails if anyone
            reaches for the window outside `show_main` ✅
+G-REL-07  A committed DELETE whose compaction fails is `partial`, never
+           `failed / 0 B`. The data is gone even when the file has not
+           shrunk; the result must say so.
+           Enforcement: code — `SqlFailure.rows_deleted` → `Outcome::Partial` ·
+           test — low_free_space_is_refused_before_anything_is_deleted,
+           the cleanup integration suite ✅
 G-REL-06  Nothing on the boot path may spawn a process without a deadline.
            `get_disk_free` used to run `df` while the window loaded its
            settings: no timeout, no way to report progress, and a hang there

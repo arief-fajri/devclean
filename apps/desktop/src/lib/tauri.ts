@@ -189,6 +189,12 @@ export interface Settings {
   sqlite_backup: boolean;
   /** Allow cleanup of AI conversation history. Default false. */
   ai_cleanup_enabled: boolean;
+  /** opencode sessions younger than this many days are kept. Default 30. */
+  opencode_history_retention_days?: number;
+  /** Delete every opencode session, ignoring retention. Default false. */
+  opencode_history_delete_all?: boolean;
+  /** Also delete event/message/part rows whose session no longer exists. */
+  opencode_history_sweep_orphans?: boolean;
   /** Check GitHub Releases for a newer version at startup. Default false —
    * DevClean makes no routine outbound request unless asked. v0.12.0. */
   check_updates_automatically: boolean;

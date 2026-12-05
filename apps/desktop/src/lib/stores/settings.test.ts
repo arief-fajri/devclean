@@ -36,6 +36,9 @@ function settings(over: Partial<Settings> = {}): Settings {
     docker_prune_scope: "off",
     sqlite_backup: false,
     ai_cleanup_enabled: false,
+    opencode_history_retention_days: 30,
+    opencode_history_delete_all: false,
+    opencode_history_sweep_orphans: false,
     check_updates_automatically: false,
     ...over,
   };
@@ -111,6 +114,27 @@ describe("save", () => {
     tauriMock.getProviders.mockResolvedValueOnce([]);
 
     expect(await settingsStore.save(next)).toBe(true);
+  });
+
+  it("asks for a rescan when the opencode history policy changed", async () => {
+    settingsStore.settings = settings();
+    const next = settings({
+      opencode_history_retention_days: 7,
+      opencode_history_sweep_orphans: true,
+    });
+    tauriMock.updateSettings.mockResolvedValueOnce(next);
+    tauriMock.getProviders.mockResolvedValueOnce([]);
+
+    expect(await settingsStore.save(next)).toBe(true);
+  });
+
+  it("does not ask for a rescan when only an unrelated setting changed", async () => {
+    settingsStore.settings = settings();
+    const next = settings({ show_preview: false });
+    tauriMock.updateSettings.mockResolvedValueOnce(next);
+    tauriMock.getProviders.mockResolvedValueOnce([]);
+
+    expect(await settingsStore.save(next)).toBe(false);
   });
 
   it("asks for a rescan when the disabled provider set changed", async () => {

@@ -3,10 +3,11 @@
 //! To add a provider (e.g. Python cache): implement this trait, add it to
 //! [`crate::all_providers`], done. No `if/else` chains elsewhere.
 
-use devclean_core::{Resource, ResourceImpact, SafetyLevel};
+use devclean_core::{ProviderContext, Resource, ResourceImpact, SafetyLevel};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How a resource must be removed. Providers declare *what* removal means;
 /// the cleanup engine + safety validator decide *whether* it may run
@@ -52,9 +53,22 @@ pub enum CleanupAction {
     /// database its owner still holds open corrupts it.
     RunSql {
         db: PathBuf,
+        /// Age-scoped statements. Each uses `?1` (cutoff, Unix milliseconds)
+        /// and `?2` (last processed rowid) and is executed in keyset-batched
+        /// loops so a huge delete cannot grow the WAL without bound.
         statements: &'static [&'static str],
+        /// Statements with no age cutoff (orphan sweep). They bind `?2` for
+        /// the keyset cursor; `?1` is unused but still bound by the executor.
+        orphan_statements: &'static [&'static str],
         bound_cutoff: i64,
+        /// Estimated size of the surviving database after the deletes. The
+        /// executor uses this for the free-space preflight, so deleting most
+        /// of a full disk does not require room for the whole original.
+        estimated_after: u64,
         checkpoint: &'static str,
+        /// Rebuild the database with `VACUUM INTO` + atomic swap after the
+        /// deletes. Never an in-place `VACUUM`: that needs up to 2× the
+        /// original file in free space.
         vacuum: bool,
         require_idle: Option<&'static str>,
     },
@@ -69,6 +83,14 @@ pub trait Provider: Send + Sync {
     /// only after the safety validator approves the path.
     fn cleanup_action(&self, path: &Path) -> CleanupAction;
 
+    /// [`Provider::cleanup_action`] with the live per-provider settings.
+    /// Providers that do not need settings keep the default and ignore the
+    /// context, so settings changes never require rebuilding provider
+    /// instances.
+    fn cleanup_action_with(&self, path: &Path, _ctx: &ProviderContext) -> CleanupAction {
+        self.cleanup_action(path)
+    }
+
     /// Current reclaimable size of a resource, re-read NOW.
     ///
     /// `None` means **"this cannot be measured"** — the cleanup engine then
@@ -80,6 +102,39 @@ pub trait Provider: Send + Sync {
     /// resource is not a directory (e.g. Docker build cache) must re-query
     /// their own source of truth.
     fn measure(&self, path: &Path) -> Option<u64>;
+
+    /// Bytes this resource can actually return under the live policy.
+    ///
+    /// Distinct from [`Provider::measure`]: `measure` is the physical size
+    /// used for `freed = before - after`; this is the eligible subset shown
+    /// to the user. The default is the physical size, which is correct for
+    /// whole-directory providers. `opencode_db` overrides it because deleting
+    /// only old sessions must never advertise the whole database.
+    fn reclaimable_bytes_with(&self, path: &Path, _ctx: &ProviderContext) -> Option<u64> {
+        self.measure(path)
+    }
+
+    /// True when the provider enforces its own age window, so the generic
+    /// `Settings.retention_days` gate must not also apply to its rows.
+    fn manages_retention(&self) -> bool {
+        false
+    }
+
+    /// Re-check that `path` still has something eligible under the live
+    /// policy, immediately before a destructive action. This is the stale
+    /// cache guard: a resource scanned days ago must not delete data that no
+    /// longer matches. `Err` carries the sentence the UI shows; the action
+    /// must not run.
+    fn revalidate(&self, _path: &Path, _ctx: &ProviderContext) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Per-provider wall-clock budget for one scan. `None` uses the manager's
+    /// global timeout. A provider whose scan must read a multi-gigabyte
+    /// SQLite log can opt into a longer, explicit budget.
+    fn scan_budget(&self) -> Option<Duration> {
+        None
+    }
 
     /// True when this provider's resources are irreplaceable USER DATA
     /// (AI conversation history) rather than a regenerable cache.
@@ -176,6 +231,17 @@ pub trait OwnScanner: Provider {
     /// entry); when set, return whatever has been found so far so the scan
     /// settles in <1s (G-SCAN-02).
     fn scan(&self, roots: &[PathBuf], cancel: &AtomicBool) -> Vec<Resource>;
+
+    /// [`OwnScanner::scan`] with the live per-provider settings. Defaults to
+    /// the settings-free scan; only providers that need a policy override it.
+    fn scan_with(
+        &self,
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+        _ctx: &ProviderContext,
+    ) -> Vec<Resource> {
+        self.scan(roots, cancel)
+    }
 }
 
 /// One provider, in whichever way it scans. The registry hands these out

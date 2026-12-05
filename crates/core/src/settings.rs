@@ -114,6 +114,24 @@ pub struct Settings {
     /// and refuse to delete until the user opts in explicitly (I11).
     #[serde(default)]
     pub ai_cleanup_enabled: bool,
+    /// How old an opencode session must be before the history cleanup may
+    /// delete it. The provider used to hardcode 30 days; the value is now a
+    /// setting so the user can keep a week, a quarter, or everything.
+    ///
+    /// `#[serde(default = ...)]` is deliberate: a derived `0` would mean
+    /// "delete every session" for an older settings file, which must never
+    /// happen by migration.
+    #[serde(default = "default_opencode_retention_days")]
+    pub opencode_history_retention_days: u32,
+    /// Delete EVERY opencode session, regardless of the retention window.
+    /// Dangerous and explicit; defaults off.
+    #[serde(default)]
+    pub opencode_history_delete_all: bool,
+    /// Also delete event/message/part rows whose session no longer exists.
+    /// These are not listed by opencode and cannot be resumed, but they are
+    /// usually the largest part of a long-lived database. Opt-in.
+    #[serde(default)]
+    pub opencode_history_sweep_orphans: bool,
     /// v0.12.0: check GitHub Releases for a newer version at startup.
     ///
     /// Defaults to FALSE. DevClean makes no routine outbound request unless
@@ -139,12 +157,32 @@ impl Default for Settings {
             docker_prune_scope: DockerPruneScope::default(),
             sqlite_backup: false,
             ai_cleanup_enabled: false,
+            opencode_history_retention_days: default_opencode_retention_days(),
+            opencode_history_delete_all: false,
+            opencode_history_sweep_orphans: false,
             check_updates_automatically: false,
         }
     }
 }
 
+fn default_opencode_retention_days() -> u32 {
+    30
+}
+
 impl Settings {
+    /// The per-provider context built from the persisted settings. One
+    /// function so the scanner and the cleanup engine can never disagree
+    /// about what the user chose.
+    pub fn provider_context(&self) -> crate::ProviderContext {
+        crate::ProviderContext {
+            opencode: crate::OpencodeHistoryPolicy {
+                retention_days: self.opencode_history_retention_days.max(1),
+                delete_all: self.opencode_history_delete_all,
+                sweep_orphans: self.opencode_history_sweep_orphans,
+            },
+        }
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let loaded: Self = std::fs::read_to_string(path)
             .ok()

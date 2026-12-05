@@ -68,6 +68,102 @@ pub fn probe_process(pattern: &str) -> ProcState {
     }
 }
 
+/// PIDs (excluding this process) that currently hold `path` open.
+///
+/// This is the gate `BEGIN EXCLUSIVE` cannot provide in WAL mode: an idle
+/// opencode connection still holds the file while another writer can take
+/// the lock. `pgrep -f opencode` is not a substitute — measured on this
+/// machine it returns "no match" while the process is alive.
+///
+/// `Err` means the platform could not answer; a destructive caller must
+/// treat that as a refusal, never as "no holders".
+pub fn file_holders(path: &Path) -> Result<Vec<u32>, String> {
+    let Some(path_str) = path.to_str() else {
+        return Err(format!("{} is not valid UTF-8", path.display()));
+    };
+    let out = super::exec::run_with_deadline(
+        "lsof",
+        &["-t", path_str],
+        devclean_core::PROVIDER_COMMAND_TIMEOUT,
+    );
+    match out {
+        Some(out) if out.status.success() => {
+            let own = std::process::id();
+            Ok(parse_pids(&out.stdout)
+                .into_iter()
+                .filter(|p| *p != own)
+                .collect())
+        }
+        // lsof exits 1 with no output when nothing holds the file.
+        Some(out) if out.status.code() == Some(1) && out.stdout.is_empty() => Ok(Vec::new()),
+        Some(out) => {
+            #[cfg(target_os = "linux")]
+            {
+                return proc_holders(path);
+            }
+            #[allow(unreachable_code)]
+            Err(format!(
+                "could not verify which processes hold the database: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            {
+                return proc_holders(path);
+            }
+            #[allow(unreachable_code)]
+            Err("could not run `lsof` to verify the database is idle".to_string())
+        }
+    }
+}
+
+fn parse_pids(stdout: &[u8]) -> Vec<u32> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn proc_holders(path: &Path) -> Result<Vec<u32>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let (dev, ino) = (meta.dev(), meta.ino());
+    let own = std::process::id();
+    let mut holders = Vec::new();
+    let entries = std::fs::read_dir("/proc").map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Ok(m) = std::fs::metadata(&target) else {
+                continue;
+            };
+            if m.dev() == dev && m.ino() == ino {
+                holders.push(pid);
+                break;
+            }
+        }
+    }
+    Ok(holders)
+}
+
 /// Authoritative gate for a SQLite file: can we take it exclusively?
 ///
 /// `Ok(())` means nothing else holds the file open and it is safe to write.
@@ -195,6 +291,46 @@ mod tests {
         drop(holder);
         // …and it becomes available again once the holder lets go.
         assert_eq!(sqlite_exclusive_available(&p), Ok(()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn an_unheld_file_reports_no_other_holders() {
+        let p = std::env::temp_dir().join(format!("devclean-holders-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let holders = file_holders(&p).expect("the platform must answer");
+        assert!(
+            !holders.contains(&std::process::id()),
+            "this process must never count as a foreign holder"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_process_holding_the_file_is_detected() {
+        use std::process::{Command, Stdio};
+        let p = std::env::temp_dir().join(format!("devclean-held-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let cmd = format!("exec 3<>'{}'; sleep 30", p.display());
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn holder");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let holders = file_holders(&p);
+        let _ = child.kill();
+        let _ = child.wait();
+        let holders = holders.expect("the platform must answer");
+        assert!(
+            holders.contains(&child.id()),
+            "child {} holding {} must be detected, got {holders:?}",
+            child.id(),
+            p.display()
+        );
         let _ = std::fs::remove_file(&p);
     }
 

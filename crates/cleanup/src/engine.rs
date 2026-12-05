@@ -1,6 +1,6 @@
 use devclean_core::{
-    CleanupPreview, CleanupPreviewItem, CleanupResult, CleanupStatus, DockerPruneScope, Resource,
-    SafetyValidator, CLEANUP_COMMAND_TIMEOUT,
+    CleanupPreview, CleanupPreviewItem, CleanupResult, CleanupStatus, DockerPruneScope,
+    ProviderContext, Resource, SafetyValidator, CLEANUP_COMMAND_TIMEOUT,
 };
 use devclean_providers::{CleanupAction, Provider};
 use std::collections::HashMap;
@@ -42,6 +42,10 @@ pub struct CleanupPolicy {
     /// `false` — it never refuses (G-SAFE-07); it only floors the scan-time
     /// safety.
     pub browser_running: bool,
+    /// Per-provider settings needed at action-construction time. The
+    /// opencode history provider uses this for its retention window, the
+    /// delete-all escape hatch, and the orphan sweep.
+    pub provider: ProviderContext,
 }
 
 /// Why a resource was refused before any action ran: the machine-readable
@@ -79,6 +83,7 @@ impl CleanupEngine {
         ids: &[String],
         resources: &HashMap<String, Resource>,
         providers: &HashMap<String, Arc<dyn Provider>>,
+        ctx: &ProviderContext,
     ) -> CleanupPreview {
         let mut items = Vec::new();
         for id in ids {
@@ -89,7 +94,9 @@ impl CleanupEngine {
             items.push(CleanupPreviewItem {
                 resource_id: id.clone(),
                 name: r.name.clone(),
-                bytes: p.measure(&r.path).unwrap_or(r.reclaimable_bytes),
+                bytes: p
+                    .reclaimable_bytes_with(&r.path, ctx)
+                    .unwrap_or(r.reclaimable_bytes),
                 safety: r.safety,
                 warning: warning_for(r),
             });
@@ -120,6 +127,10 @@ impl CleanupEngine {
         on_progress: Option<CleanupProgressFn>,
         policy: &CleanupPolicy,
     ) -> Vec<CleanupResult> {
+        // Starting a run clears any previous cancellation so a stale flag can
+        // never poison a new run (mirrors `ScanManager::run`). Without this,
+        // cancelling once left the process-wide engine cancelled forever.
+        self.cancelled.store(false, Ordering::SeqCst);
         let mut out = Vec::new();
         let total = ids.len();
         let mut done = 0usize;
@@ -136,7 +147,7 @@ impl CleanupEngine {
                 // Gates run BEFORE any measurement or filesystem access.
                 match refusal_for(r, p, policy) {
                     Some(reason) => refused_result(id, r, reason),
-                    None => self.clean_one(id, r, p, validator, &lookup),
+                    None => self.clean_one(id, r, p, validator, &lookup, &policy.provider),
                 }
             };
             done += 1;
@@ -164,6 +175,9 @@ impl CleanupEngine {
         lookup: impl Fn(&str) -> Option<std::path::PathBuf>,
         on_progress: Option<CleanupProgressFn>,
     ) -> Vec<CleanupResult> {
+        // A fresh run must not inherit a previous cancellation (see
+        // `execute_gated`); `execute` is a public entry point too.
+        self.cancelled.store(false, Ordering::SeqCst);
         let mut out = Vec::new();
         let total = ids.len();
         let mut done = 0usize;
@@ -179,7 +193,7 @@ impl CleanupEngine {
                 };
                 // The ungated primitive removes outright: it exists for unit
                 // tests that exercise measurement, not for user-facing runs.
-                self.clean_one(id, r, p, validator, &lookup)
+                self.clean_one(id, r, p, validator, &lookup, &ProviderContext::default())
             };
             done += 1;
             if let Some(cb) = &on_progress {
@@ -197,6 +211,7 @@ impl CleanupEngine {
         provider: &Arc<dyn Provider>,
         validator: &SafetyValidator,
         lookup: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+        ctx: &ProviderContext,
     ) -> CleanupResult {
         let start = Instant::now();
         // Resolve the authoritative path server-side (I1).
@@ -205,7 +220,14 @@ impl CleanupEngine {
         // the cache may already have shrunk or grown (P4).
         let before = provider.measure(&path);
 
-        let action = provider.cleanup_action(&path);
+        // A resource from a stale scan must be refused before anything is
+        // written. The opencode provider re-runs its cheap eligibility survey
+        // here; directory providers keep the default `Ok(())`.
+        if let Err(e) = provider.revalidate(&path, ctx) {
+            return failed(id, before, provider, &path, start, e);
+        }
+
+        let action = provider.cleanup_action_with(&path, ctx);
         let outcome: Result<Outcome, String> = match &action {
             CleanupAction::RemoveDir(path) => {
                 // I2: validate before touching anything. Every cleanup is
@@ -275,7 +297,9 @@ impl CleanupEngine {
             CleanupAction::RunSql {
                 db,
                 statements,
+                orphan_statements,
                 bound_cutoff,
+                estimated_after,
                 checkpoint,
                 vacuum,
                 require_idle,
@@ -286,20 +310,38 @@ impl CleanupEngine {
                 if let Err(e) = validator.validate_path(db) {
                     return failed(id, before, provider, db, start, e.to_string());
                 }
-                crate::sql::run_sql(
+                match crate::sql::run_sql(
                     db,
                     statements,
+                    orphan_statements,
                     *bound_cutoff,
+                    *estimated_after,
                     checkpoint,
                     *vacuum,
                     *require_idle,
-                )
-                .map(Outcome::freed)
+                ) {
+                    Ok(o) => Ok(Outcome::freed(o.freed)),
+                    Err(f) if f.rows_deleted > 0 => {
+                        // The DELETE committed, the rebuild did not. The
+                        // data is gone; the file has not shrunk. Report the
+                        // partial state honestly instead of "failed, 0 B".
+                        let freed = before
+                            .zip(provider.measure(&path))
+                            .map(|(b, a)| b.saturating_sub(a))
+                            .unwrap_or(0);
+                        Ok(Outcome::Partial {
+                            freed,
+                            error: f.error,
+                        })
+                    }
+                    Err(f) => Err(f.error),
+                }
             }
         };
 
         let (status, freed, error) = match outcome {
-            Ok(o) => (CleanupStatus::Success, o.freed, None),
+            Ok(Outcome::Freed(freed)) => (CleanupStatus::Success, freed, None),
+            Ok(Outcome::Partial { freed, error }) => (CleanupStatus::Partial, freed, Some(error)),
             Err(error) => Self::failed_outcome(before, provider, &path, error),
         };
         CleanupResult {
@@ -350,16 +392,18 @@ fn failed(
     }
 }
 
-/// What a successful action produced: bytes returned to the filesystem
-/// right now. Every cleanup is permanent since 1.0.0.
-#[derive(Debug, Clone, Copy)]
-struct Outcome {
-    freed: u64,
+/// What an action produced. `Partial` is the honest state after rows were
+/// deleted but the file could not be compacted: the logical data is gone,
+/// the bytes are not back yet.
+#[derive(Debug, Clone)]
+enum Outcome {
+    Freed(u64),
+    Partial { freed: u64, error: String },
 }
 
 impl Outcome {
     fn freed(freed: u64) -> Self {
-        Self { freed }
+        Self::Freed(freed)
     }
 }
 
@@ -407,6 +451,8 @@ fn refusal_for(r: &Resource, p: &Arc<dyn Provider>, policy: &CleanupPolicy) -> O
         // The probe result only counts for providers that declare the gate,
         // exactly as the scanner ANDs it before stamping.
         browser_running: p.held_while_browsers_run() && policy.browser_running,
+        provider_manages_retention: p.manages_retention(),
+        opencode: policy.provider.opencode,
     };
     let (reason, detail) = devclean_core::block_reason_for(r, inputs)?;
     Some(Refusal { reason, detail })
@@ -575,7 +621,12 @@ mod tests {
         let engine = CleanupEngine::default();
         let lookup = |id: &str| resources.get(id).map(|r| r.path.clone());
 
-        let preview = engine.preview(&["nm:0001".to_string()], &resources, &providers);
+        let preview = engine.preview(
+            &["nm:0001".to_string()],
+            &resources,
+            &providers,
+            &ProviderContext::default(),
+        );
         assert_eq!(preview.items.len(), 1);
         assert!(preview.total_bytes >= 2000);
 
@@ -654,8 +705,12 @@ mod tests {
         });
         resources.insert(r.id.clone(), r);
 
-        let preview =
-            CleanupEngine::default().preview(&["nm:0102".to_string()], &resources, &providers);
+        let preview = CleanupEngine::default().preview(
+            &["nm:0102".to_string()],
+            &resources,
+            &providers,
+            &ProviderContext::default(),
+        );
 
         assert_eq!(preview.items.len(), 1);
         assert!(
@@ -741,9 +796,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Cancelling mid-run stops the remaining queue but still reports progress
+    /// for the item that was in flight (I5). The flag is set from the progress
+    /// callback, i.e. AFTER the first item finished — a cancel issued before a
+    /// run is a stale flag and is cleared (see `new_run_clears_previous_cancel`).
     #[test]
     fn cancelled_items_still_report_progress() {
         let (root, target) = fixture("prog-cancel");
+        let target2 = root.join("proj2/node_modules");
+        std::fs::create_dir_all(&target2).unwrap();
+        std::fs::write(target2.join("b.js"), "z".repeat(500)).unwrap();
+        let (mut resources, providers) = setup();
+        resources.insert("nm:0001".to_string(), resource("nm:0001", &target));
+        resources.insert("nm:0002".to_string(), resource("nm:0002", &target2));
+        let validator = SafetyValidator::new(vec![root.clone()]);
+        let engine = CleanupEngine::default();
+        let lookup = |id: &str| resources.get(id).map(|r| r.path.clone());
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = std::sync::Arc::clone(&seen);
+        let cancel_engine = engine.clone();
+        let cb: CleanupProgressFn = Box::new(move |done, total, r| {
+            seen_cb.lock().unwrap().push((done, total, r.status));
+            // Cancel after the first item so the second is skipped.
+            if done == 1 {
+                cancel_engine.cancel();
+            }
+        });
+        let results = engine.execute(
+            &["nm:0001".to_string(), "nm:0002".to_string()],
+            &resources,
+            &providers,
+            &validator,
+            lookup,
+            Some(cb),
+        );
+        assert_eq!(results[0].status, CleanupStatus::Success);
+        assert_eq!(results[1].status, CleanupStatus::Cancelled);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (1, 2, CleanupStatus::Success),
+                (2, 2, CleanupStatus::Cancelled)
+            ]
+        );
+        assert!(!target.exists(), "the in-flight item must be cleaned");
+        assert!(target2.exists(), "cancelled item must be untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A stale cancel must not poison the next run. Before the fix, `cancel()`
+    /// set a process-wide flag that was never cleared, so every later cleanup
+    /// reported `Cancelled` and deleted nothing.
+    #[test]
+    fn new_run_clears_previous_cancel() {
+        let (root, target) = fixture("recover-cancel");
         let (mut resources, providers) = setup();
         resources.insert("nm:0001".to_string(), resource("nm:0001", &target));
         let validator = SafetyValidator::new(vec![root.clone()]);
@@ -751,25 +858,52 @@ mod tests {
         engine.cancel();
         let lookup = |id: &str| resources.get(id).map(|r| r.path.clone());
 
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_cb = std::sync::Arc::clone(&seen);
-        let cb: CleanupProgressFn = Box::new(move |done, total, r| {
-            seen_cb.lock().unwrap().push((done, total, r.status));
-        });
         let results = engine.execute(
             &["nm:0001".to_string()],
             &resources,
             &providers,
             &validator,
             lookup,
-            Some(cb),
+            None,
         );
-        assert_eq!(results[0].status, CleanupStatus::Cancelled);
         assert_eq!(
-            *seen.lock().unwrap(),
-            vec![(1, 1, CleanupStatus::Cancelled)]
+            results[0].status,
+            CleanupStatus::Success,
+            "a fresh run must ignore the previous cancel, got {:?}",
+            results[0].status
         );
-        assert!(target.exists(), "cancelled item must be untouched");
+        assert!(!target.exists(), "the run must actually clean the target");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The gated entry point (what the Tauri command calls) must reset too,
+    /// since it shares the same engine as the cancelled run.
+    #[test]
+    fn gated_run_clears_previous_cancel() {
+        let (root, target) = fixture("recover-cancel-gated");
+        let (mut resources, providers) = setup();
+        resources.insert("nm:0001".to_string(), resource("nm:0001", &target));
+        let validator = SafetyValidator::new(vec![root.clone()]);
+        let engine = CleanupEngine::default();
+        engine.cancel();
+        let lookup = |id: &str| resources.get(id).map(|r| r.path.clone());
+
+        let results = engine.execute_gated(
+            &["nm:0001".to_string()],
+            &resources,
+            &providers,
+            &validator,
+            lookup,
+            None,
+            &CleanupPolicy::default(),
+        );
+        assert_eq!(
+            results[0].status,
+            CleanupStatus::Success,
+            "a fresh gated run must ignore the previous cancel, got {:?}",
+            results[0].status
+        );
+        assert!(!target.exists(), "the run must actually clean the target");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1418,6 +1552,7 @@ mod tests {
                 ai_cleanup_enabled: true,
                 retention_days: None,
                 browser_running: false,
+                provider: Default::default(),
             },
         );
         assert_eq!(out[0].status, CleanupStatus::Failed);
@@ -1455,6 +1590,7 @@ mod tests {
                 ai_cleanup_enabled: true,
                 retention_days: None,
                 browser_running: false,
+                provider: Default::default(),
             },
         );
         assert_eq!(out[0].status, CleanupStatus::Success, "{:?}", out[0].error);

@@ -83,13 +83,24 @@ class SettingsStore {
       // Captured BEFORE `updateSettings` overwrites `this.settings` —
       // comparing the saved value against `next` would always be equal.
       const beforeRetention = this.settings?.retention_days ?? null;
+      const beforeOpencode = [
+        this.settings?.opencode_history_retention_days ?? 30,
+        this.settings?.opencode_history_delete_all ?? false,
+        this.settings?.opencode_history_sweep_orphans ?? false,
+      ].join("|");
       this.settings = await updateSettings(next);
       this.providers = await getProviders();
       const changed =
         beforeRoots !== key(next.scan_roots) ||
         beforeExcluded !== key(next.excluded_paths) ||
         beforeDisabled !== key(next.disabled_providers) ||
-        beforeRetention !== (next.retention_days ?? null);
+        beforeRetention !== (next.retention_days ?? null) ||
+        beforeOpencode !==
+          [
+            next.opencode_history_retention_days ?? 30,
+            next.opencode_history_delete_all ?? false,
+            next.opencode_history_sweep_orphans ?? false,
+          ].join("|");
       if (beforeRoots !== key(next.scan_roots)) await this.refreshCandidates();
       return changed;
     } catch (e) {
